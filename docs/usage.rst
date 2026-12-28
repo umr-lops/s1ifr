@@ -61,6 +61,9 @@ The "Sentinel-1 Pieuvre" tool used to sort and store SAFE products into the stan
     # Perform a dry run to check the expected destination path without moving data
     archivesafe --input-safe /incoming/S1A...SAFE --dryrun
 
+    # Also check the MD5 of every file listed in manifest.safe before archiving
+    archivesafe --input-safe /incoming/S1A...SAFE --archivename datawork --checksum
+
 Reference Tables
 ----------------
 

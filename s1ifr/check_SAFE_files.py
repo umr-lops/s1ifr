@@ -16,6 +16,7 @@ from s1ifr.produce_list_file_S1 import list_safe_s1_ifr_fs
 from s1ifr.utils import give_me_level_from_type, load_config
 
 SECURITY_SECONDS = 300
+MD5_BLOCK_SIZE = 8 * 1024 * 1024  # bytes
 table_subdir_subprod = {
     "L0S": ("support"),
     "L0C": ("support"),
@@ -149,30 +150,76 @@ def check_presence_of_manifest_file(manifestpath):
     return manifestfileok
 
 
-def exploit_check_sum(safepath):
-    """use the checksum value of manifest file to control that the data is not corrupted"""
+def compute_md5(file_path, block_size=MD5_BLOCK_SIZE) -> str:
+    """
+    compute the MD5 of a file, read by blocks to keep the memory usage low
 
+    Args:
+        file_path (str): full path of the file
+        block_size (int): number of bytes read at once [optional]
+
+    Returns:
+        (str): hexadecimal digest, lower case
+    """
+    md5 = hashlib.md5(usedforsecurity=False)
+    with open(file_path, "rb") as fid:
+        while block := fid.read(block_size):
+            md5.update(block)
+    return md5.hexdigest()
+
+
+def exploit_check_sum(safepath) -> bool:
+    """
+    use the MD5 checksums of the manifest file to control that the data is not corrupted
+
+    A file listed in the manifest but missing on disk is a corruption. Any other
+    read error (OSError) is raised: it tells nothing about the product itself.
+
+    Args:
+        safepath (str): full path of the SAFE product
+
+    Returns:
+        flag (bool): True if all the files match their checksum
+    """
     flag = True
+    nb_checked = 0
     manifestpath = os.path.join(safepath, "manifest.safe")
     xmlcontent = minidom.parse(manifestpath)
-    check_sums_values = xmlcontent.getElementsByTagName("checksum")
-    files_path = xmlcontent.getElementsByTagName("fileLocation")
-    for jj, cc in enumerate(check_sums_values):
-        dat_file_name = files_path[jj].getAttribute("href")
-        md5_official = cc.firstChild.nodeValue
-
-        # find the corresponding data file
-        dat_file_path = os.path.join(safepath, dat_file_name)
-        md5 = hashlib.md5(open(dat_file_path).read()).hexdigest()
+    for byte_stream in xmlcontent.getElementsByTagName("byteStream"):
+        locations = byte_stream.getElementsByTagName("fileLocation")
+        checksums = [
+            cc
+            for cc in byte_stream.getElementsByTagName("checksum")
+            if (cc.getAttribute("checksumName") or "MD5").upper() == "MD5"
+            and cc.firstChild is not None
+        ]
+        if not locations or not checksums:
+            logging.warning(
+                "byteStream without file location or MD5 in %s", manifestpath
+            )
+            continue
+        dat_file_path = os.path.normpath(
+            os.path.join(safepath, locations[0].getAttribute("href"))
+        )
+        md5_official = checksums[0].firstChild.nodeValue.strip().lower()
+        nb_checked += 1
+        try:
+            md5 = compute_md5(dat_file_path)
+        except FileNotFoundError:
+            flag = False
+            logging.error("checksum: file %s is missing", dat_file_path)
+            continue
         if md5 != md5_official:
             flag = False
-            logging.debug(
-                "corruption checksum %s path %s, md5 got %s",
-                md5_official,
+            logging.error(
+                "checksum: file %s is corrupted, md5 expected %s, got %s",
                 dat_file_path,
+                md5_official,
                 md5,
             )
-    logging.debug("exploit_check_sum %s", flag)
+    if nb_checked == 0:
+        logging.warning("no MD5 checksum found in %s", manifestpath)
+    logging.debug("exploit_check_sum %s (%s files)", flag, nb_checked)
     return flag
 
 
@@ -208,7 +255,8 @@ def safe_checker(
     SAFE is ok by default to avoid lots of deletions (for examplt if the
     Args:
         safe_path (str): full path of SAFE product
-        file_handler (int): file handler to write logs
+        logpath (str): full path of the file listing the corrupted SAFE
+        enable_checksum (bool): True -> compare the files to the MD5 of the manifest [optional]
         security_time (int): nber of seconds to wait before checking [optional]
     Return:
         flag_ok_safe (bool): True if the SAFE is OK, False if it is corrupted
@@ -247,10 +295,9 @@ def safe_checker(
             logging.info("sub dirs test: KO")
         else:
             logging.info("sub dirs test: OK")
-        if enable_checksum is True:
-            if (
-                exploit_check_sum(safe_path) is False
-            ):  # commented since I had memory error
+        # the checksum is the slowest test: useless if the SAFE is already KO
+        if enable_checksum is True and flag_ok_safe is True:
+            if exploit_check_sum(safe_path) is False:
                 write_to_log(logpath, "checksum discrepancy", safe_path)
                 flag_ok_safe = False
                 logging.info("checksum test: KO")

@@ -19,6 +19,7 @@ import sys
 import time
 import traceback
 import zipfile
+import zlib
 
 from s1ifr.check_SAFE_files import safe_checker
 from s1ifr.clean_sentinel1_duplicates_function import check_duplicate
@@ -59,6 +60,7 @@ def finalize_archiving(
     config_path,
     ziptype="",
     archive_name="datawork",
+    enable_checksum=False,
 ):
     """
     mv the safe to archive directory then chmod
@@ -69,6 +71,7 @@ def finalize_archiving(
         config_path (str): path to the configuration file for s1ifr
         ziptype (str): .tar or .zip or ''
         archive_name (str):
+        enable_checksum (bool): True -> check the MD5 of the files before archiving [optional]
     """
     conf = load_config(config_path=config_path)
     tmp_dir = conf["paths"]["scratch"]["satwave"]
@@ -79,7 +82,20 @@ def finalize_archiving(
         "sentinel1_quality_check_after_unzip.txt",
     )
 
-    is_ok_safe = safe_checker(unzipped_safe, logpath=logpath, security_time=0)
+    try:
+        is_ok_safe = safe_checker(
+            unzipped_safe,
+            logpath=logpath,
+            enable_checksum=enable_checksum,
+            security_time=0,
+        )
+    except OSError:
+        # e.g. I/O error on the file system: it does not mean that the product is
+        # corrupted, so nothing is deleted and it can be sorted at the next run.
+        logging.exception(
+            "impossible to check %s, it is kept in spool", unzipped_safe
+        )
+        return FAILED
 
     if os.path.exists(final_place) is True:
         logging.warning(
@@ -159,6 +175,7 @@ def sort_one_safe(
     other_archive="datawork",
     security_second=600,
     dryrun=False,
+    enable_checksum=False,
 ):
     """
     :input:
@@ -168,6 +185,7 @@ def sort_one_safe(
         other_archive (str) : name of the archive where to store the file [optional]
         security_second (int): number minimum of seconds since last modification [optional]
         dryrun (bool): do not uncompress nor move the product
+        enable_checksum (bool): check the MD5 of the files before archiving [optional]
     :output:
         doom_flag (str): tell what appended to the SAFE treated
         cpt_dupli (int): counter of duplicate
@@ -268,6 +286,7 @@ def sort_one_safe(
                             ziptype=".tar",
                             archive_name=other_archive,
                             config_path=config_path,
+                            enable_checksum=enable_checksum,
                         )
                 elif full_path_safe.endswith(".zip"):
                     spool_dir = which_spool_dir(
@@ -278,6 +297,7 @@ def sort_one_safe(
                     logging.debug("spool dir: %s", spool_dir)
                     logging.debug("pwd: %s %s", os.curdir, os.getcwd())
 
+                    unzip_flag = NORMAL
                     try:
                         with zipfile.ZipFile(full_path_safe) as zf:
                             zf.extractall(spool_dir)
@@ -285,10 +305,17 @@ def sort_one_safe(
                             "unzip via zipfile succeeded for %s",
                             full_path_safe,
                         )
-                    except (zipfile.BadZipFile, OSError) as e:
+                    except (zipfile.BadZipFile, zlib.error, EOFError) as e:
+                        logging.error(
+                            "%s is corrupted : %s", full_path_safe, e
+                        )
+                        unzip_flag = QUARANTINED
+                    except OSError as e:
+                        # e.g. disk full: the zip itself can be valid
                         logging.error(
                             "Error uncompressing %s : %s", full_path_safe, e
                         )
+                        unzip_flag = FAILED
 
                     unziped_safe = full_path_safe.strip(".zip")
                     unziped_safe = unziped_safe.replace(
@@ -305,7 +332,23 @@ def sort_one_safe(
                     testexistenceuncompressedsafe = os.path.exists(
                         unziped_safe
                     )
-                    if testexistenceuncompressedsafe:
+                    if unzip_flag != NORMAL:
+                        # never archive a SAFE partially extracted
+                        if testexistenceuncompressedsafe:
+                            remove_safe_from_disk(unziped_safe)
+                        if unzip_flag == QUARANTINED:
+                            quarantine_ticket(
+                                full_path_safe,
+                                other_archive,
+                                config_path=config_path,
+                            )
+                        else:
+                            logging.warning(
+                                "%s is kept in spool since it could not be uncompressed",
+                                full_path_safe,
+                            )
+                        doom_flag = unzip_flag
+                    elif testexistenceuncompressedsafe:
                         doom_flag = finalize_archiving(
                             archive_dir,
                             unziped_safe,
@@ -313,6 +356,7 @@ def sort_one_safe(
                             ziptype=".zip",
                             archive_name=other_archive,
                             config_path=config_path,
+                            enable_checksum=enable_checksum,
                         )
                     else:
                         logging.error(
@@ -335,6 +379,7 @@ def sort_one_safe(
                         final_place,
                         archive_name=other_archive,
                         config_path=config_path,
+                        enable_checksum=enable_checksum,
                     )
                 elif "tar." in full_path_safe:
                     logging.debug(
@@ -422,6 +467,13 @@ def main():
         help="do not unzip nor move product,"
         " to be used to check final path expected",
     )
+    parser.add_argument(
+        "--checksum",
+        action="store_true",
+        default=False,
+        help="check the MD5 of the files listed in manifest.safe before archiving,"
+        " a corrupted product is not archived (default: structure checks only)",
+    )
     args = parser.parse_args()
     fmt = "%(asctime)s %(levelname)s %(filename)s(%(lineno)d) %(message)s"
     if args.verbose:
@@ -452,6 +504,7 @@ def main():
         security_second=0,
         dryrun=args.dryrun,
         config_path=args.config_path,
+        enable_checksum=args.checksum,
     )
     logging.info("time to sort the data %1.1f seconds", time.time() - t0)
     if doom_flag == FAILED:
