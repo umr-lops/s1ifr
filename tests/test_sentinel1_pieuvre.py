@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+import zipfile
 from unittest.mock import patch
 
 from s1ifr import sentinel1_pieuvre
@@ -656,6 +657,7 @@ class TestMainFunction(unittest.TestCase):
             config_path=self.config_path,
             verbose=False,
             dryrun=False,
+            checksum=False,
         )
         mock_sort.return_value = (sentinel1_pieuvre.NORMAL, 0)
 
@@ -666,6 +668,7 @@ class TestMainFunction(unittest.TestCase):
             security_second=0,
             dryrun=False,
             config_path=self.config_path,
+            enable_checksum=False,
         )
 
     @patch("s1ifr.sentinel1_pieuvre.sort_one_safe")
@@ -678,6 +681,7 @@ class TestMainFunction(unittest.TestCase):
             config_path=self.config_path,
             verbose=True,
             dryrun=True,
+            checksum=False,
         )
         mock_sort.return_value = (sentinel1_pieuvre.NORMAL, 0)
 
@@ -688,6 +692,7 @@ class TestMainFunction(unittest.TestCase):
             security_second=0,
             dryrun=True,
             config_path=self.config_path,
+            enable_checksum=False,
         )
 
     @patch("s1ifr.sentinel1_pieuvre.sort_one_safe")
@@ -700,6 +705,7 @@ class TestMainFunction(unittest.TestCase):
             config_path=self.config_path,
             verbose=False,
             dryrun=False,
+            checksum=False,
         )
         mock_sort.return_value = (sentinel1_pieuvre.FAILED, 0)
 
@@ -725,6 +731,7 @@ class TestMainFunction(unittest.TestCase):
                     config_path=self.config_path,
                     verbose=False,
                     dryrun=False,
+                    checksum=False,
                 )
                 mock_sort.return_value = (flag, 0)
                 sentinel1_pieuvre.main()  # must not raise SystemExit
@@ -804,17 +811,16 @@ class TestEdgeCases(unittest.TestCase):
         mock_spool_dir.return_value = "/fake/spool"
         mock_product_present.return_value = (True, None, None)
 
-        # Mock unzip to fail with CalledProcessError
-        mock_check_output.side_effect = subprocess.CalledProcessError(
-            1, "unzip"
-        )
-
-        result, _ = sentinel1_pieuvre.sort_one_safe(
-            full_path_safe=safe_path,
-            config_path=self.config_path,
-            security_second=0,
-            dryrun=False,
-        )
+        with patch(
+            "s1ifr.sentinel1_pieuvre.zipfile.ZipFile",
+            side_effect=zipfile.BadZipFile("not a zip"),
+        ):
+            result, _ = sentinel1_pieuvre.sort_one_safe(
+                full_path_safe=safe_path,
+                config_path=self.config_path,
+                security_second=0,
+                dryrun=False,
+            )
 
         # The function should quarantine the file
         self.assertEqual(result, sentinel1_pieuvre.QUARANTINED)
